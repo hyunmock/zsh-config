@@ -1,5 +1,6 @@
 # wt - git worktree wrapper
-# wt add <worktree-name> <branch-name>  : create worktree + copy .env/CLAUDE.md/AGENTS.md + cd
+# wt add [opts] <worktree-name> <branch-name>  : create worktree + copy .env/CLAUDE.md/AGENTS.md + cd
+# wt remove|rm [opts] <name|path>      : git worktree remove (sibling names resolved; all git options passed through)
 # wt list                               : list sibling worktrees as "name  [branch]  path"
 # wt switch | wt sw [worktree-name]     : fzf-pick (or jump directly by name) an existing worktree and cd into it
 # wt <anything-else>                    : passthrough to `git worktree`
@@ -39,11 +40,25 @@ _wt_format_entries() {
 }
 
 _wt_add() {
-    local wt_name="$1"
-    local branch_name="$2"
+    local -a git_opts pos
+    local branch_opt=""
+    while (( $# )); do
+        case "$1" in
+            -b|-B)
+                branch_opt="$1"; git_opts+=("$1" "$2"); shift 2 || { echo "Error: $branch_opt requires a value"; return 1; } ;;
+            --reason|--orphan)
+                if [[ "$1" == --reason ]]; then git_opts+=("$1" "$2"); shift 2 || return 1; else git_opts+=("$1"); shift; fi ;;
+            --reason=*|-*) git_opts+=("$1"); shift ;;
+            --) shift; pos+=("$@"); break ;;
+            *) pos+=("$1"); shift ;;
+        esac
+    done
 
-    if [[ -z "$wt_name" || -z "$branch_name" ]]; then
-        echo "Usage: wt add <worktree-name> <branch-name>"
+    local wt_name="${pos[1]}"
+    local branch_name="${pos[2]}"
+
+    if [[ -z "$wt_name" || ( -z "$branch_name" && -z "$branch_opt" ) ]]; then
+        echo "Usage: wt add [git-worktree-add options] <worktree-name> <branch-name>"
         return 1
     fi
 
@@ -60,10 +75,12 @@ _wt_add() {
         return 1
     fi
 
-    if git show-ref --verify --quiet "refs/heads/$branch_name"; then
-        git worktree add "$wt_path" "$branch_name" || return 1
+    if [[ -n "$branch_opt" ]]; then
+        git worktree add "${git_opts[@]}" "$wt_path" ${branch_name:+"$branch_name"} || return 1
+    elif git show-ref --verify --quiet "refs/heads/$branch_name"; then
+        git worktree add "${git_opts[@]}" "$wt_path" "$branch_name" || return 1
     else
-        git worktree add -b "$branch_name" "$wt_path" || return 1
+        git worktree add "${git_opts[@]}" -b "$branch_name" "$wt_path" || return 1
     fi
 
     local f
@@ -72,6 +89,28 @@ _wt_add() {
     done
 
     cd "$wt_path" && pwd
+}
+
+# wt remove [git-worktree-remove options] <worktree-name|path>...
+# sibling worktree names are resolved to paths; all options are passed to git.
+_wt_remove() {
+    local -a args
+    local arg match
+    local -a entries
+    entries=(${(f)"$(_wt_entries 2>/dev/null)"})
+    for arg in "$@"; do
+        if [[ "$arg" == -* || "$arg" == */* ]]; then
+            args+=("$arg")
+            continue
+        fi
+        match=""
+        local e
+        for e in $entries; do
+            [[ "${${(s:\t:)e}[2]}" == "$arg" ]] && { match="${e%%$'\t'*}"; break; }
+        done
+        args+=("${match:-$arg}")
+    done
+    git worktree remove "${args[@]}"
 }
 
 _wt_list() {
@@ -143,6 +182,10 @@ wt() {
             shift
             _wt_add "$@"
             ;;
+        remove|rm)
+            shift
+            _wt_remove "$@"
+            ;;
         list)
             if [[ -n "$2" ]]; then
                 git worktree "$@"
@@ -167,6 +210,8 @@ _wt() {
         2)
             subcmds=(
                 'add:create worktree + branch'
+                'remove:remove a worktree'
+                'rm:remove a worktree'
                 'list:list sibling worktrees'
                 'switch:fzf-pick an existing worktree'
                 'sw:fzf-pick an existing worktree'
@@ -187,6 +232,9 @@ _wt() {
                     _describe -t branches 'branch name' branches
                     ;;
             esac
+            ;;
+        remove|rm)
+            compadd -- ${(f)"$(_wt_entries 2>/dev/null | cut -f2)"}
             ;;
         switch|sw)
             local current_path parent_path
