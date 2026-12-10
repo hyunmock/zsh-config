@@ -116,23 +116,42 @@ _wt_add() {
 # wt remove [git-worktree-remove options] <worktree-name|path>...
 # sibling worktree names are resolved to paths; all options are passed to git.
 _wt_remove() {
-    local -a args
+    local -a args targets
     local arg match
     local -a entries
     entries=(${(f)"$(_wt_entries 2>/dev/null)"})
     for arg in "$@"; do
-        if [[ "$arg" == -* || "$arg" == */* ]]; then
+        if [[ "$arg" == -* ]]; then
             args+=("$arg")
             continue
         fi
-        match=""
-        local e
-        for e in $entries; do
-            [[ "${${(s:\t:)e}[2]}" == "$arg" ]] && { match="${e%%$'\t'*}"; break; }
-        done
-        args+=("${match:-$arg}")
+        if [[ "$arg" != */* ]]; then
+            match=""
+            local e
+            for e in $entries; do
+                [[ "${${(ps:\t:)e}[2]}" == "$arg" ]] && { match="${e%%$'\t'*}"; break; }
+            done
+            arg="${match:-$arg}"
+        fi
+        [[ "$arg" == */* ]] && arg="${arg:A}"
+        args+=("$arg")
+        targets+=("$arg")
     done
-    git worktree remove "${args[@]}"
+
+    # If the shell is inside a worktree being removed, step out to the main worktree first
+    # (restored if the removal fails).
+    local main saved="$PWD" t inside=0
+    main=$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10); exit}')
+    for t in $targets; do
+        [[ "$PWD" == "$t" || "$PWD" == "$t"/* ]] && inside=1
+    done
+    if (( inside )) && [[ -n "$main" ]]; then
+        cd "$main" || return 1
+        git worktree remove "${args[@]}" || { cd "$saved"; return 1; }
+        pwd
+    else
+        git worktree remove "${args[@]}"
+    fi
 }
 
 _wt_list() {
@@ -260,11 +279,11 @@ _wt() {
             local cur
             cur=$(git rev-parse --show-toplevel 2>/dev/null)
             wt_entries=(${(f)"$(_wt_entries 2>/dev/null | awk -F'\t' -v cur="$cur" '$1 != cur { print $2 ":" $1 }')"})
-            (( ${#wt_entries} )) && _describe -t worktrees 'worktree' wt_entries
+            (( ${#wt_entries} )) && _describe -t worktrees 'worktree' wt_entries -S ''
             ;;
         *)
             _git
             ;;
     esac
 }
-compdef _wt wt
+(( $+functions[compdef] )) && compdef _wt wt
