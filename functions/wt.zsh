@@ -1,24 +1,38 @@
 # wt - git worktree wrapper
-# wt add [opts] <worktree-name> <branch-name>  : create worktree + copy .env/CLAUDE.md/AGENTS.md + cd
-# wt remove|rm [opts] <name|path>      : git worktree remove (sibling names resolved; all git options passed through)
-# wt list                               : list sibling worktrees as "name  [branch]  path"
+# Worktrees live in $WT_ROOT/<repo>/<branch> ($WT_ROOT defaults to ~/worktree; '/' in branch -> '-')
+# wt add [opts] <branch-name> [start-point] : create worktree + copy .env/CLAUDE.md/AGENTS.md + cd
+# wt add -b <new-branch> [start-point]      : same, always creating a new branch
+# wt remove|rm [opts] <name|path>      : git worktree remove (names resolved within this repo's worktrees; all git options passed through)
+# wt list                               : list this repo's worktrees as "name  [branch]  path"
 # wt switch | wt sw [worktree-name]     : fzf-pick (or jump directly by name) an existing worktree and cd into it
 # wt <anything-else>                    : passthrough to `git worktree`
 
-# path\tname\tbranch for every sibling worktree (including the current one)
+# worktree root; override with WT_ROOT
+_wt_root() { echo "${WT_ROOT:-$HOME/worktree}"; }
+
+# $WT_ROOT/<repo> for the current repo (<repo> = basename of the main worktree)
+_wt_base() {
+    local main
+    main=$(git worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10); exit}')
+    [[ -z "$main" ]] && return 1
+    echo "$(_wt_root)/${main:t}"
+}
+
+# path\tname\tbranch for the main worktree and every worktree under $WT_ROOT/<repo>
 _wt_entries() {
-    local current_path
-    current_path=$(git rev-parse --show-toplevel 2>/dev/null)
-    if [[ -z "$current_path" ]]; then
+    local base main
+    base=$(_wt_base)
+    if [[ -z "$base" ]]; then
         echo "Error: Not a git repository." >&2
         return 1
     fi
-    local parent_path="${current_path:h}"
+    main=$(git worktree list --porcelain | awk '/^worktree /{print substr($0,10); exit}')
 
-    git worktree list --porcelain | awk -v parent="$parent_path" '
+    git worktree list --porcelain | awk -v base="$base" -v main="$main" '
+        function ok(p) { return p == main || (index(p, base "/") == 1 && index(substr(p, length(base) + 2), "/") == 0) }
         /^worktree /  { path = substr($0, 10); n = split(path, a, "/"); name = a[n] }
-        /^branch /    { b = $0; sub(/^branch refs\/heads\//, "", b); if (path ~ "^" parent "/[^/]+$") print path "\t" name "\t" b }
-        /^detached$/  { if (path ~ "^" parent "/[^/]+$") print path "\t" name "\t(detached)" }
+        /^branch /    { b = $0; sub(/^branch refs\/heads\//, "", b); if (ok(path)) print path "\t" name "\t" b }
+        /^detached$/  { if (ok(path)) print path "\t" name "\t(detached)" }
     '
 }
 
@@ -41,11 +55,11 @@ _wt_format_entries() {
 
 _wt_add() {
     local -a git_opts pos
-    local branch_opt=""
+    local branch_opt="" branch_val=""
     while (( $# )); do
         case "$1" in
             -b|-B)
-                branch_opt="$1"; git_opts+=("$1" "$2"); shift 2 || { echo "Error: $branch_opt requires a value"; return 1; } ;;
+                branch_opt="$1"; branch_val="$2"; git_opts+=("$1" "$2"); shift 2 || { echo "Error: $branch_opt requires a value"; return 1; } ;;
             --reason|--orphan)
                 if [[ "$1" == --reason ]]; then git_opts+=("$1" "$2"); shift 2 || return 1; else git_opts+=("$1"); shift; fi ;;
             --reason=*|-*) git_opts+=("$1"); shift ;;
@@ -54,33 +68,41 @@ _wt_add() {
         esac
     done
 
-    local wt_name="${pos[1]}"
-    local branch_name="${pos[2]}"
+    local branch_name start_point
+    if [[ -n "$branch_opt" ]]; then
+        branch_name="$branch_val"; start_point="${pos[1]}"
+    else
+        branch_name="${pos[1]}"; start_point="${pos[2]}"
+    fi
 
-    if [[ -z "$wt_name" || ( -z "$branch_name" && -z "$branch_opt" ) ]]; then
-        echo "Usage: wt add [git-worktree-add options] <worktree-name> <branch-name>"
+    if [[ -z "$branch_name" ]]; then
+        echo "Usage: wt add [git-worktree-add options] <branch-name> [start-point]"
+        echo "       wt add -b <new-branch> [start-point]"
         return 1
     fi
 
-    local repo_root
+    local repo_root base
     repo_root=$(git rev-parse --show-toplevel 2>/dev/null)
-    if [[ -z "$repo_root" ]]; then
+    base=$(_wt_base)
+    if [[ -z "$repo_root" || -z "$base" ]]; then
         echo "Error: Not a git repository."
         return 1
     fi
 
-    local wt_path="${repo_root:h}/${wt_name}"
+    # $WT_ROOT/<repo>/<branch>  ('/' in branch names becomes '-')
+    local wt_path="$base/${branch_name//\//-}"
     if [[ -e "$wt_path" ]]; then
         echo "Error: Path already exists: $wt_path"
         return 1
     fi
+    mkdir -p "$base" || return 1
 
     if [[ -n "$branch_opt" ]]; then
-        git worktree add "${git_opts[@]}" "$wt_path" ${branch_name:+"$branch_name"} || return 1
+        git worktree add "${git_opts[@]}" "$wt_path" ${start_point:+"$start_point"} || return 1
     elif git show-ref --verify --quiet "refs/heads/$branch_name"; then
         git worktree add "${git_opts[@]}" "$wt_path" "$branch_name" || return 1
     else
-        git worktree add "${git_opts[@]}" -b "$branch_name" "$wt_path" || return 1
+        git worktree add "${git_opts[@]}" -b "$branch_name" "$wt_path" ${start_point:+"$start_point"} || return 1
     fi
 
     local f
@@ -212,7 +234,7 @@ _wt() {
                 'add:create worktree + branch'
                 'remove:remove a worktree'
                 'rm:remove a worktree'
-                'list:list sibling worktrees'
+                'list:list worktrees of this repo'
                 'switch:fzf-pick an existing worktree'
                 'sw:fzf-pick an existing worktree'
             )
@@ -225,9 +247,6 @@ _wt() {
         add)
             case $CURRENT in
                 3)
-                    _message 'worktree name'
-                    ;;
-                4)
                     branches=(${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)"})
                     _describe -t branches 'branch name' branches
                     ;;
@@ -237,18 +256,11 @@ _wt() {
             compadd -- ${(f)"$(_wt_entries 2>/dev/null | cut -f2)"}
             ;;
         switch|sw)
-            local current_path parent_path
-            current_path=$(git rev-parse --show-toplevel 2>/dev/null)
-            if [[ -n "$current_path" ]]; then
-                parent_path="${current_path:h}"
-                local -a wt_entries
-                wt_entries=(${(f)"$(git worktree list --porcelain | awk -v cur="$current_path" -v parent="$parent_path" '
-                    /^worktree /  { path = substr($0, 10); n = split(path, a, "/"); name = a[n] }
-                    /^branch /    { if (path != cur && path ~ "^" parent "/[^/]+$") print name ":" path; path=""; name="" }
-                    /^detached$/  { if (path != cur && path ~ "^" parent "/[^/]+$") print name ":" path; path=""; name="" }
-                ')"})
-                _describe -t worktrees 'worktree' wt_entries
-            fi
+            local -a wt_entries
+            local cur
+            cur=$(git rev-parse --show-toplevel 2>/dev/null)
+            wt_entries=(${(f)"$(_wt_entries 2>/dev/null | awk -F'\t' -v cur="$cur" '$1 != cur { print $2 ":" $1 }')"})
+            (( ${#wt_entries} )) && _describe -t worktrees 'worktree' wt_entries
             ;;
         *)
             _git
