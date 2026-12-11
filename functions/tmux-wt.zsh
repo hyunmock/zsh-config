@@ -1,6 +1,7 @@
 # tmux-wt - tmux sessions for git worktrees (builds on wt.zsh, which stays tmux-agnostic)
-# tmux-wt sw [worktree-name] : fzf-pick (or name) a worktree of this repo, create its tmux session if
-#                              missing, then switch-client (inside tmux) or attach (outside)
+# tmux-wt add <wt add args> : create a worktree (like `wt add`) plus its tmux session, then switch/attach to it
+# tmux-wt sw [worktree-name] : fzf-pick (or name) an EXISTING tmux session of this repo's worktrees and
+#                              switch-client (inside tmux) or attach (outside); never creates anything
 # tmux-wt clean              : kill tmux sessions whose worktree directory under $WT_ROOT is gone
 
 source "${${(%):-%x}:A:h}/wt.zsh"
@@ -21,25 +22,48 @@ _tmux_wt_session_name() {
     echo "${name//[.:-]/_}"
 }
 
-# create the session for a worktree path if needed, then go there
-_tmux_wt_open() {
-    local p="$1" name
-    name=$(_tmux_wt_session_name "$p")
-    # same short name already used by a different worktree -> fall back to the full dir name
-    if tmux has-session -t "=$name" 2>/dev/null &&
-       [[ "$(tmux display-message -p -t "=$name:" '#{session_path}' 2>/dev/null)" != "$p" ]]; then
-        name=$(_tmux_wt_session_name "$p" full)
-    fi
-    if ! tmux has-session -t "=$name" 2>/dev/null; then
-        tmux new-session -d -s "$name" -c "$p" || return 1
-    fi
+# existing session whose directory is worktree path $1 (prints its name; fails if none)
+_tmux_wt_find_session() {
+    local p="$1" n sp
+    while IFS=$'\t' read -r n sp; do
+        [[ "$sp" == "$p" ]] && { echo "$n"; return 0; }
+    done < <(tmux list-sessions -F "#{session_name}"$'\t'"#{session_path}" 2>/dev/null)
+    return 1
+}
+
+# switch-client (inside tmux) or attach (outside) to an existing session
+_tmux_wt_go() {
     if [[ -n "$TMUX" ]]; then
-        tmux switch-client -t "=$name"
+        tmux switch-client -t "=$1"
     else
-        tmux attach-session -t "=$name"
+        tmux attach-session -t "=$1"
     fi
 }
 
+# create the session for a worktree path (reuse if one already exists), then go there
+_tmux_wt_open() {
+    local p="$1" name
+    name=$(_tmux_wt_find_session "$p")
+    if [[ -z "$name" ]]; then
+        name=$(_tmux_wt_session_name "$p")
+        # same short name already used by a different worktree -> fall back to the full dir name
+        tmux has-session -t "=$name" 2>/dev/null && name=$(_tmux_wt_session_name "$p" full)
+        tmux has-session -t "=$name" 2>/dev/null ||
+            tmux new-session -d -s "$name" -c "$p" || return 1
+    fi
+    _tmux_wt_go "$name"
+}
+
+# tmux-wt add: create worktree via `wt add` (same args), then its tmux session, then go there
+_tmux_wt_add() {
+    local out p
+    out=$(_wt_add "$@") || { [[ -n "$out" ]] && echo "$out"; return 1; }
+    p="${out##*$'\n'}"
+    [[ -d "$p" ]] || { [[ -n "$out" ]] && echo "$out"; return 1; }
+    _tmux_wt_open "$p"
+}
+
+# tmux-wt sw: switch to an EXISTING session of one of this repo's worktrees (never creates anything)
 _tmux_wt_switch() {
     local target="$1"
 
@@ -52,20 +76,29 @@ _tmux_wt_switch() {
     raw_entries=$(_wt_entries)
     [[ -z "$raw_entries" ]] && { echo "Error: No worktrees found."; return 1; }
 
+    local p wname _br sess
+    local -a lines   # "session<TAB>worktree-name<TAB>path"
+    while IFS=$'\t' read -r p wname _br; do
+        sess=$(_tmux_wt_find_session "$p") && lines+=("$sess"$'\t'"$wname"$'\t'"$p")
+    done <<< "$raw_entries"
+
     if [[ -n "$target" ]]; then
-        local matches
-        matches=$(echo "$raw_entries" | awk -F'\t' -v p="$target" -v n="${target:t}" '$1 == p || $2 == n')
-        if [[ -z "$matches" ]]; then
-            echo "Error: No worktree matching '$target'"
+        local -a m
+        m=(${(M)lines:#*$'\t'${target:t}$'\t'*} ${(M)lines:#*$'\t'$target})
+        m=(${(u)m})
+        if (( ${#m} == 0 )); then
+            echo "Error: No existing tmux session for worktree '$target' (create it with: tmux-wt add)"
             return 1
-        elif [[ $(echo "$matches" | wc -l) -gt 1 ]]; then
-            echo "Error: Multiple worktrees matching '$target':"
-            echo "$matches" | cut -f2
+        elif (( ${#m} > 1 )); then
+            echo "Error: Multiple sessions matching '$target':"
+            printf '%s\n' "${(@)m%%$'\t'*}"
             return 1
         fi
-        _tmux_wt_open "${matches%%$'\t'*}"
+        _tmux_wt_go "${m[1]%%$'\t'*}"
         return
     fi
+
+    (( ${#lines} )) || { echo "Error: No existing tmux sessions for this repo's worktrees (create one with: tmux-wt add)"; return 1; }
 
     if ! command -v fzf >/dev/null 2>&1; then
         echo "Error: fzf is not installed. Please install fzf to use tmux-wt sw."
@@ -73,9 +106,9 @@ _tmux_wt_switch() {
     fi
 
     local selected
-    selected=$(echo "$raw_entries" | _wt_format_entries |
-        fzf --height=40% --reverse --prompt="Select worktree: " --with-nth=2 --delimiter='\t') || return 1
-    [[ -n "$selected" ]] && _tmux_wt_open "${selected%%$'\t'*}"
+    selected=$(printf '%s\n' "${lines[@]}" |
+        fzf --height=40% --reverse --prompt="Select session: " --with-nth=1,2 --delimiter=$'\t') || return 1
+    [[ -n "$selected" ]] && _tmux_wt_go "${selected%%$'\t'*}"
 }
 
 _tmux_wt_clean() {
@@ -113,10 +146,12 @@ tmux-wt() {
         return 1
     fi
     case "$1" in
+        add)       shift; _tmux_wt_add "$@" ;;
         sw|switch) shift; _tmux_wt_switch "$@" ;;
         clean)     _tmux_wt_clean ;;
         *)
-            echo "Usage: tmux-wt sw [worktree-name]   open/switch to a worktree's tmux session"
+            echo "Usage: tmux-wt add <wt add args>    create worktree + its tmux session and go there"
+            echo "       tmux-wt sw [worktree-name]   switch to an existing worktree tmux session"
             echo "       tmux-wt clean                kill sessions whose worktree is gone"
             return 1
             ;;
@@ -127,12 +162,19 @@ _tmux-wt() {
     local -a subcmds names
     if (( CURRENT == 2 )); then
         subcmds=(
-            'sw:open or switch to a worktree tmux session'
+            'add:create worktree + tmux session'
+            'sw:switch to an existing worktree tmux session'
             'clean:kill tmux sessions whose worktree is gone'
         )
         _describe -t commands 'tmux-wt command' subcmds
+    elif (( CURRENT == 3 )) && [[ "${words[2]}" == add ]]; then
+        names=(${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null)"})
+        (( ${#names} )) && _describe -t branches 'branch name' names
     elif (( CURRENT == 3 )) && [[ "${words[2]}" == (sw|switch) ]]; then
-        names=(${(f)"$(_wt_entries 2>/dev/null | awk -F'\t' '{ print $2 ":" $1 }')"})
+        local p wname _br
+        while IFS=$'\t' read -r p wname _br; do
+            _tmux_wt_find_session "$p" >/dev/null && names+=("$wname:$p")
+        done < <(_wt_entries 2>/dev/null)
         (( ${#names} )) && _describe -t worktrees 'worktree' names -S ''
     fi
 }
